@@ -171,3 +171,17 @@ curl -s "http://localhost:9193/api/vod/series/158/episodes/" \
   | python3 -c "import sys,json; d=json.load(sys.stdin); print(len(d), 'episodes')"
 # Should print: 53 episodes
 ```
+
+## Agent skills
+
+### Issue tracker
+
+GitHub Issues on `ramgoat/strmvod`, accessed via the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default five-role vocabulary: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: one `CONTEXT.md` plus `docs/adr/` at the repo root. See `docs/agents/domain.md`.

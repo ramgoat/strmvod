@@ -255,6 +255,171 @@ def resolve_movie_tmdb_id(name: str, year_field: Any, cache: Dict[str, Any],
     return {"tmdb_id": None, "reason": m["outcome"], "searched": True, "message": msg}
 
 
+# ---------------------------------------------------------------------------
+# Episode fetch for series (issue #2).
+# Plain-data functions: no Django, no network. Clock, sleep, provider client
+# and apply function are passed in.
+# ---------------------------------------------------------------------------
+
+SERIES_LOCK_PATH = "/data/strmvod_write_series.lock"
+EPISODE_FETCH_ERROR_STOP = 5
+TMDB_STATUS_RECHECK_SECONDS = 30 * 24 * 3600
+RUNNING_TMDB_STATUSES = ("Returning Series", "In Production")
+
+
+def _as_int(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def episode_pairs(episodes: Any) -> Set[Tuple[int, int]]:
+    """Distinct (season, episode number) pairs in a get_series_info 'episodes' value."""
+    pairs: Set[Tuple[int, int]] = set()
+    if not isinstance(episodes, dict):
+        return pairs
+    for season, items in episodes.items():
+        if not isinstance(items, list):
+            continue
+        for ep in items:
+            if isinstance(ep, dict):
+                pairs.add((_as_int(season), _as_int(ep.get("episode_num", 0))))
+    return pairs
+
+
+def classify_series_info(series_info: Any, stored_pairs: int) -> str:
+    """'empty', 'shrunk' or 'apply' for a provider response, given the pairs stored for that account."""
+    episodes = series_info.get("episodes") if isinstance(series_info, dict) else None
+    count = len(episode_pairs(episodes))
+    if count == 0:
+        return "empty"
+    if count < stored_pairs:
+        return "shrunk"
+    return "apply"
+
+
+def describe_fetch_error(exc: BaseException) -> str:
+    """Exception class and HTTP status only. The text of provider client errors embeds credentials."""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    return f"{type(exc).__name__}" + (f" (HTTP {status})" if status else "")
+
+
+def tmdb_status_needs_check(entry: Optional[Dict[str, Any]], now: float) -> bool:
+    if not entry or not entry.get("tmdb_status_checked"):
+        return True
+    return now - float(entry["tmdb_status_checked"]) >= TMDB_STATUS_RECHECK_SECONDS
+
+
+def build_fetch_queue(candidates: List[Dict[str, Any]], state: Dict[str, Any], now: float,
+                      interval_s: float, cap: int,
+                      status_of: Callable[[Dict[str, Any]], Optional[str]]) -> List[Dict[str, Any]]:
+    """Series to fetch this run, in order, at most `cap`.
+
+    candidates: one dict per series for the relation Dispatcharr's provider-info
+    endpoint would pick, with keys key, tmdb_id, fetched, last_episode_refresh (epoch or None).
+    1. Never-fetched series with a TMDB ID and no attempt within the interval.
+    2. Fetched series whose TMDB status is running or unknown, with last refresh and
+       last attempt both older than the interval, oldest refresh first. A series whose
+       last outcome was not 'ok' is retried after the interval whatever its status.
+    """
+    def attempted_recently(c):
+        entry = state.get(c["key"]) or {}
+        return now - float(entry.get("last_attempt", 0)) < interval_s
+
+    queue = [c for c in candidates if c["tmdb_id"] and not c["fetched"] and not attempted_recently(c)][:cap]
+    refresh = [c for c in candidates
+               if c["tmdb_id"] and c["fetched"] and not attempted_recently(c)
+               and (c["last_episode_refresh"] is None or now - c["last_episode_refresh"] >= interval_s)]
+    refresh.sort(key=lambda c: c["last_episode_refresh"] or 0)
+    for c in refresh:
+        if len(queue) >= cap:
+            break
+        if (state.get(c["key"]) or {}).get("last_outcome", "ok") != "ok":
+            queue.append(c)
+            continue
+        status = status_of(c)
+        if not status or status in RUNNING_TMDB_STATUSES:
+            queue.append(c)
+    return queue
+
+
+def run_fetch_phase(queue: List[Dict[str, Any]], fetch: Callable[[Dict[str, Any]], Any],
+                    stored_pairs: Callable[[Dict[str, Any]], int],
+                    apply: Callable[[Dict[str, Any], Dict[str, Any]], bool],
+                    sleep: Callable[[float], None], delay_s: float, now: Callable[[], float],
+                    state: Dict[str, Any], log: Callable[[str], None]) -> Dict[str, Any]:
+    """Fetch, check and apply episodes for each queued series.
+
+    apply() returns True when Dispatcharr confirmed the refresh, False when it was rolled back.
+    Five 'error' outcomes in a row end the phase. Never passes an empty result to apply().
+    """
+    counts = {"ok": 0, "empty": 0, "shrunk": 0, "error": 0}
+    consecutive_errors = 0
+    stop = None
+    attempted = 0
+    for i, c in enumerate(queue):
+        if i:
+            sleep(delay_s)
+        attempted += 1
+        try:
+            info = fetch(c)
+            kind = classify_series_info(info, stored_pairs(c))
+            if kind == "apply":
+                outcome = "ok" if apply(c, info["episodes"]) else "error"
+                if outcome == "error":
+                    log(f"[SERIES {c['series_id']}] episode fetch failed: apply not confirmed, rolled back")
+            else:
+                outcome = kind
+                log(f"[SERIES {c['series_id']}] episode fetch {kind}: not applied")
+        except Exception as e:
+            outcome = "error"
+            log(f"[SERIES {c['series_id']}] episode fetch failed: {describe_fetch_error(e)}")
+        entry = state.setdefault(c["key"], {})
+        entry["last_attempt"] = now()
+        entry["last_outcome"] = outcome
+        counts[outcome] += 1
+        if outcome == "ok":
+            consecutive_errors = 0
+            log(f"[SERIES {c['series_id']}] episode fetch ok")
+        elif outcome == "error":
+            consecutive_errors += 1
+            if consecutive_errors >= EPISODE_FETCH_ERROR_STOP:
+                stop = f"{EPISODE_FETCH_ERROR_STOP} errors in a row"
+                break
+    return {"attempted": attempted, **counts, "stop": stop}
+
+
+def try_lock(path: str):
+    """Non-blocking exclusive file lock. Returns an open file to pass to release_lock, or None."""
+    import fcntl
+    f = open(path, "a")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
+def release_lock(f) -> None:
+    import fcntl
+    try:
+        fcntl.flock(f, fcntl.LOCK_UN)
+    finally:
+        f.close()
+
+
+def existing_strm_files(series_dir: str) -> Set[str]:
+    """.strm files already under a series folder (kept by cleanup while the series has no stored episodes)."""
+    found: Set[str] = set()
+    for dirpath, _dirs, files in os.walk(series_dir):
+        for f in files:
+            if f.lower().endswith(".strm"):
+                found.add(os.path.normpath(os.path.join(dirpath, f)))
+    return found
+
+
 class Plugin:
     """VOD .STRM Writer Plugin for Dispatcharr proxy."""
 
@@ -274,6 +439,9 @@ class Plugin:
         {"id": "verbose", "label": "Verbose Per-Item Logs", "type": "boolean", "default": True},
         {"id": "debug_log", "label": "Debug Logging", "type": "boolean", "default": False, "help_text": "Write detailed debug logs to /data/vod_strm_debug.log (file is overwritten each run)"},
         {"id": "scheduled_times_movies", "label": "Movie Schedule (24-hour format)", "type": "string", "default": "", "placeholder": "0300,1500", "help_text": "Comma-separated times to run movies daily (HHMM format). Example: 0300,1500. Leave blank to disable. Uses system timezone."},
+        {"id": "episode_fetch_delay_ms", "label": "Delay Between Episode Fetches (ms)", "type": "number", "default": 500, "help_text": "Pause between provider requests when fetching series episodes."},
+        {"id": "episode_fetch_max_per_run", "label": "Maximum Series Fetched Per Run", "type": "number", "default": 500, "help_text": "Cap on provider requests for episodes per Write Series run."},
+        {"id": "episode_refresh_interval_days", "label": "Refresh Interval for Running Series (days)", "type": "number", "default": 7, "help_text": "Series that TMDB lists as still running are refetched after this many days. Failed fetches are retried after the same interval."},
         {"id": "scheduled_times_series", "label": "Series Schedule (24-hour format)", "type": "string", "default": "", "placeholder": "0400,1600", "help_text": "Comma-separated times to run series daily (HHMM format). Example: 0400,1600. Leave blank to disable. Uses system timezone."},
     ]
 
@@ -414,7 +582,7 @@ class Plugin:
                             try:
                                 scheduled_settings = settings.copy()
                                 scheduled_settings["dry_run"] = False
-                                result = self._write_series(scheduled_settings, logger)
+                                result = self._write_series_locked(scheduled_settings, logger)
                                 logger.info(f"Scheduled series scan completed: {result.get('message', 'Done')}")
                             except Exception as e:
                                 logger.error(f"Error in scheduled series scan: {e}")
@@ -836,6 +1004,127 @@ class Plugin:
     
         return removed_count, notes
     
+    def _write_series_locked(self, settings: Dict[str, Any], logger: Any, lock=None) -> Dict[str, Any]:
+        """Run _write_series under the whole-run lock. Acquires it unless the caller already holds it."""
+        if lock is None:
+            lock = try_lock(SERIES_LOCK_PATH)
+            if lock is None:
+                logger.info("write_series already running")
+                return {"status": "error", "message": "already running"}
+        try:
+            return self._write_series(settings, logger)
+        except Exception:
+            logger.exception("write_series failed")
+            return {"status": "error", "message": "write_series failed"}
+        finally:
+            release_lock(lock)
+
+    def _series_relations(self) -> Dict[int, Dict[str, Any]]:
+        """Per series, the relation Dispatcharr's provider-info endpoint picks:
+        highest-priority active account, lowest relation id."""
+        from apps.vod.models import M3USeriesRelation
+        rels = (M3USeriesRelation.objects.filter(m3u_account__is_active=True)
+                .select_related("series")
+                .order_by("series_id", "-m3u_account__priority", "id"))
+        out: Dict[int, Dict[str, Any]] = {}
+        for r in rels:
+            if r.series_id in out:
+                continue
+            out[r.series_id] = {
+                "key": f"{r.m3u_account_id}:{r.external_series_id}",
+                "series_id": r.series_id,
+                "relation_id": r.id,
+                "account_id": r.m3u_account_id,
+                "external_series_id": r.external_series_id,
+                "tmdb_id": (r.series.tmdb_id or "").strip(),
+                "fetched": bool((r.custom_properties or {}).get("episodes_fetched")),
+                "last_episode_refresh": r.last_episode_refresh.timestamp() if r.last_episode_refresh else None,
+            }
+        return out
+
+    def _xc_client(self, account: Any) -> Any:
+        """Provider client for an account. Replaced by canned responses in integration tests."""
+        from core.xtream_codes import Client as XtreamCodesClient
+        return XtreamCodesClient(account.server_url, account.username, account.password,
+                                 account.get_user_agent().user_agent)
+
+    def _apply_episodes(self, c: Dict[str, Any], episodes: Dict[str, Any]) -> bool:
+        """Hand a provider response to Dispatcharr inside a transaction; roll back unless
+        the relation's last_episode_refresh advanced."""
+        from django.db import transaction
+        from apps.vod.models import M3USeriesRelation
+        from apps.vod import tasks as vod_tasks
+
+        class NotConfirmed(Exception):
+            pass
+
+        try:
+            with transaction.atomic():
+                rel = M3USeriesRelation.objects.select_related("m3u_account", "series").get(id=c["relation_id"])
+                before = rel.last_episode_refresh
+                vod_tasks.refresh_series_episodes(rel.m3u_account, rel.series, rel.external_series_id,
+                                                  episodes_data=episodes)
+                after = M3USeriesRelation.objects.get(id=rel.id).last_episode_refresh
+                if after is None or (before is not None and after <= before):
+                    raise NotConfirmed()
+        except NotConfirmed:
+            return False
+        return True
+
+    def _stored_pairs(self, c: Dict[str, Any]) -> int:
+        from apps.vod.models import Episode
+        return (Episode.objects.filter(series_id=c["series_id"], m3u_relations__m3u_account_id=c["account_id"])
+                .values_list("season_number", "episode_number").distinct().count())
+
+    def _episode_fetch_phase(self, settings: Dict[str, Any], state: Dict[str, Any],
+                             tmdb_api_key: str, logger: Any) -> Dict[str, Any]:
+        """Fetch episodes from the provider for queued series, then apply them in Dispatcharr."""
+        from apps.m3u.models import M3UAccount
+
+        def int_setting(key, default):
+            try:
+                return max(0, int(settings.get(key, default)))
+            except (TypeError, ValueError):
+                return default
+
+        delay_s = int_setting("episode_fetch_delay_ms", 500) / 1000.0
+        cap = int_setting("episode_fetch_max_per_run", 500)
+        interval_s = int_setting("episode_refresh_interval_days", 7) * 24 * 3600
+        now = time.time()
+
+        def status_of(c):
+            entry = state.setdefault(c["key"], {})
+            if tmdb_api_key and tmdb_status_needs_check(entry, now):
+                data = self._tmdb_lookup_series(c["tmdb_id"], tmdb_api_key, logger)
+                if data:
+                    entry["tmdb_status"] = data.get("status")
+                    entry["tmdb_status_checked"] = now
+            return entry.get("tmdb_status")
+
+        candidates = sorted(self._series_relations().values(), key=lambda c: c["series_id"])
+        queue = build_fetch_queue(candidates, state, now, interval_s, cap, status_of)
+        logger.info("Episode fetch: %d series queued (cap %d, delay %d ms)", len(queue), cap, int(delay_s * 1000))
+
+        clients: Dict[int, Any] = {}
+
+        def fetch(c):
+            client = clients.get(c["account_id"])
+            if client is None:
+                client = self._xc_client(M3UAccount.objects.get(id=c["account_id"]))
+                clients[c["account_id"]] = client
+            return client.get_series_info(c["external_series_id"])
+
+        try:
+            summary = run_fetch_phase(queue, fetch, self._stored_pairs, self._apply_episodes, time.sleep,
+                                      delay_s, time.time, state, logger.info)
+        finally:
+            for client in clients.values():
+                try:
+                    client.close()
+                except Exception:
+                    pass
+        return summary
+
     def _write_movies(self, settings: Dict[str, Any], logger: Any) -> Dict[str, Any]:
         """Write .strm files for movies."""
         root = settings.get("movies_root", "/vod/movies")
@@ -1013,11 +1302,19 @@ class Plugin:
         ensure_dir(root)
         logger.info("Fetching series from database...")
 
+        manifest = load_manifest(root)
+        fetch_state = manifest.get("episode_fetch", {})
+        fetch_summary = None
+        if dry_run:
+            logger.info("Episode fetch skipped for dry run")
+        else:
+            fetch_summary = self._episode_fetch_phase(settings, fetch_state, tmdb_api_key, logger)
+        relations = self._series_relations()
+
         series_rows = self._fetch_series(dry_run=dry_run)
         logger.info("Fetched %d series from database", len(series_rows))
         logger.info("Total series fetched: %d", len(series_rows))
 
-        manifest = load_manifest(root)
         manifest_files = manifest.get("files", {})
         tmdb_cache = manifest.get("tmdb_cache", {})
         live_paths = set()
@@ -1058,10 +1355,20 @@ class Plugin:
                 continue
 
             if not episodes_data:
+                # Keep existing files: Dispatcharr may be between deleting and rebuilding episodes.
+                if os.path.isdir(series_dir):
+                    live_paths.update(existing_strm_files(series_dir))
                 skipped += 1
-                reasons["no_episodes"] = reasons.get("no_episodes", 0) + 1
-                if verbose:
-                    logger.info("[SERIES %s] skip: no episodes found (%s)", series_id, series_name)
+                rel = relations.get(series_id)
+                fetched_empty = rel and (fetch_state.get(rel["key"]) or {}).get("last_outcome") == "empty"
+                if rel and not rel["fetched"] and not fetched_empty:
+                    reasons["episodes_not_fetched"] = reasons.get("episodes_not_fetched", 0) + 1
+                    if verbose:
+                        logger.info("[SERIES %s] skip: episodes not fetched yet (%s)", series_id, series_name)
+                else:
+                    reasons["no_episodes"] = reasons.get("no_episodes", 0) + 1
+                    if verbose:
+                        logger.info("[SERIES %s] skip: no episodes found (%s)", series_id, series_name)
                 continue
 
             ensure_dir(series_dir)
@@ -1142,8 +1449,14 @@ class Plugin:
 
         manifest["files"] = manifest_files
         manifest["tmdb_cache"] = tmdb_cache
+        manifest["episode_fetch"] = fetch_state
         if not dry_run:
             save_manifest(root, manifest)
+        if fetch_summary is not None:
+            remaining = sum(1 for r in relations.values() if r["tmdb_id"] and not r["fetched"])
+            logger.info("Episode fetch summary: attempted=%d ok=%d empty=%d shrunk=%d error=%d never_fetched_remaining=%d stop=%s",
+                        fetch_summary["attempted"], fetch_summary["ok"], fetch_summary["empty"],
+                        fetch_summary["shrunk"], fetch_summary["error"], remaining, fetch_summary["stop"] or "none")
         logger.info("Series processing complete: created=%d, updated=%d, skipped=%d, errors=%d", created, updated, skipped, errors)
 
         removed = 0
@@ -1157,7 +1470,7 @@ class Plugin:
                 if len(notes) > 20:
                     logger.info("[SERIES CLEANUP] ...and %d more notes.", len(notes) - 20)
 
-        return {"status": "ok", "scope": "series", "created": created, "updated": updated, "skipped": skipped, "errors": errors, "removed": removed, "dry_run": dry_run, "count_input": len(series_rows), "skip_reasons": reasons}
+        return {"status": "ok", "scope": "series", "created": created, "updated": updated, "skipped": skipped, "errors": errors, "removed": removed, "dry_run": dry_run, "count_input": len(series_rows), "skip_reasons": reasons, "episode_fetch": fetch_summary}
 
     def run(self, action: str, params: dict, context: dict) -> Dict[str, Any]:
         """Main entry point for plugin actions."""
@@ -1174,7 +1487,13 @@ class Plugin:
             if action == "write_movies":
                 return self._write_movies(settings, logger)
             if action == "write_series":
-                return self._write_series(settings, logger)
+                lock = try_lock(SERIES_LOCK_PATH)
+                if lock is None:
+                    logger.info("write_series already running")
+                    return {"status": "error", "message": "already running"}
+                threading.Thread(target=self._write_series_locked, args=(settings, logger, lock),
+                                 name="vod-strm-write-series", daemon=True).start()
+                return {"status": "ok", "message": "started; results go to the log"}
             return {"status": "error", "message": f"Unknown action: {action}"}
 
         except Exception as e:

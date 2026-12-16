@@ -3,3 +3,5 @@ docker/.data
 /docker/.vod
 /docker/.emby-config
 /docker/.seerr-config
+__pycache__/
+.pytest_cache/

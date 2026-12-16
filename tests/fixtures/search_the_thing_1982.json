@@ -1,0 +1,36 @@
+{
+ "query": "The Thing",
+ "year": 1982,
+ "results": [
+  {
+   "id": 1091,
+   "title": "The Thing",
+   "original_title": "The Thing",
+   "release_date": "1982-06-25"
+  },
+  {
+   "id": 741271,
+   "title": "The Making of 'The Thing'",
+   "original_title": "The Making of 'The Thing'",
+   "release_date": "1982-06-09"
+  },
+  {
+   "id": 30363,
+   "title": "The State of Things",
+   "original_title": "Der Stand der Dinge",
+   "release_date": "1982-10-20"
+  },
+  {
+   "id": 901269,
+   "title": "The Bright and Dark Side of Things",
+   "original_title": "Лице И Опако",
+   "release_date": "1982-01-01"
+  },
+  {
+   "id": 1041504,
+   "title": "أشياء ضد القانون",
+   "original_title": "أشياء ضد القانون",
+   "release_date": "1982-02-15"
+  }
+ ]
+}

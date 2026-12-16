@@ -3,8 +3,9 @@ import json
 import re
 import time
 import threading
+import unicodedata
 from datetime import datetime
-from typing import Dict, Any, List, Tuple, Set, Optional
+from typing import Dict, Any, List, Tuple, Set, Optional, Callable
 import requests
 import shutil
 
@@ -115,6 +116,143 @@ def normalize_host(host: str) -> str:
     host = (host or "").strip()
     host = re.sub(r"^\s*https?://", "", host, flags=re.I)
     return host.strip().strip("/")
+
+
+# ---------------------------------------------------------------------------
+# TMDB search for movies without a TMDB ID (issue #3).
+# Plain-data functions: no Django, no network. TMDB access is passed in.
+# ---------------------------------------------------------------------------
+
+TMDB_SEARCH_MISS_RETRY_SECONDS = 7 * 24 * 3600
+YEAR_SUFFIX_RE = re.compile(r"\s*\((\d{4})\)\s*$")
+
+
+class TmdbSearchError(Exception):
+    """A TMDB search request failed. The message never contains the request URL."""
+
+
+def strip_year_suffix(name: str) -> str:
+    """Remove a trailing '(YYYY)' from a name."""
+    return YEAR_SUFFIX_RE.sub("", name or "").strip()
+
+
+def extract_movie_year(name: Optional[str], year: Any) -> Optional[int]:
+    """Year from Dispatcharr's year field, else a trailing (YYYY) in the name."""
+    try:
+        if year and int(year) > 0:
+            return int(year)
+    except (TypeError, ValueError):
+        pass
+    m = YEAR_SUFFIX_RE.search(name or "")
+    return int(m.group(1)) if m else None
+
+
+def normalize_title(title: Optional[str]) -> str:
+    """Lower case, accents and punctuation removed, '&' equals 'and', trailing (YYYY) stripped."""
+    s = strip_year_suffix(title or "")
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    s = s.lower().replace("&", " and ")
+    s = re.sub(r"[^\w\s]|_", "", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def tmdb_search_cache_key(title: str, year: int) -> str:
+    return f"{normalize_title(title)}|{year}"
+
+
+def _result_year(result: Dict[str, Any]) -> Optional[int]:
+    date = result.get("release_date") or ""
+    return int(date[:4]) if len(date) >= 4 and date[:4].isdigit() else None
+
+
+def match_tmdb_search_results(title: str, year: int, results: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Apply the match rule to one page of /3/search/movie results.
+
+    Accepts a result only when exactly one result has the same normalized title
+    (title or original_title) and the same year.
+    """
+    wanted = normalize_title(title)
+    ids: List[int] = []
+    for r in results:
+        if _result_year(r) != year:
+            continue
+        if wanted in (normalize_title(r.get("title")), normalize_title(r.get("original_title"))):
+            if r.get("id") not in ids:
+                ids.append(r.get("id"))
+    if not results:
+        return {"outcome": "tmdb_no_results", "count": 0, "ids": []}
+    if not ids:
+        return {"outcome": "tmdb_no_exact_match", "count": len(results), "ids": []}
+    if len(ids) > 1:
+        return {"outcome": "tmdb_ambiguous", "count": len(ids), "ids": ids}
+    return {"outcome": "matched", "count": len(results), "ids": ids}
+
+
+def tmdb_search_message(outcome: str, title: str, year: Optional[int], name: str = "",
+                        count: int = 0, ids: Optional[List[int]] = None, error: str = "") -> str:
+    """Log line for each search outcome (design comment on issue #3)."""
+    ids = ids or []
+    if outcome == "missing_year":
+        return f"skip: no year for '{name}', TMDB search not attempted"
+    if outcome == "tmdb_no_results":
+        return f"skip: TMDB search returned 0 results for '{title}' ({year})"
+    if outcome == "tmdb_no_exact_match":
+        return f"skip: TMDB search returned {count} results for '{title}' ({year}) with no exact matches"
+    if outcome == "tmdb_ambiguous":
+        return (f"skip: TMDB search returned {count} results with the same title and year for "
+                f"'{title}' ({year}): ids={','.join(str(i) for i in ids)}")
+    if outcome == "tmdb_search_error":
+        return f"skip: TMDB search failed for '{title}' ({year}): {error}"
+    if outcome == "matched":
+        return f"TMDB search matched '{title}' ({year}) to id={ids[0]}"
+    return f"skip: {outcome}"
+
+
+def resolve_movie_tmdb_id(name: str, year_field: Any, cache: Dict[str, Any],
+                          search: Optional[Callable[[str, int], List[Dict[str, Any]]]],
+                          now: float) -> Dict[str, Any]:
+    """Find a TMDB ID for a movie that Dispatcharr has none for.
+
+    `search` is None when no TMDB request may be made (dry run): only cached
+    matches are used then. Returns a dict with keys:
+      tmdb_id    matched ID or None
+      reason     skip_reasons counter name, None on a match
+      message    log line
+      searched   True when a TMDB request was made
+    Misses are cached and searched again after 7 days. Failed requests are not cached.
+    """
+    year = extract_movie_year(name, year_field)
+    if year is None:
+        return {"tmdb_id": None, "reason": "missing_year", "searched": False,
+                "message": tmdb_search_message("missing_year", "", None, name=name)}
+    title = strip_year_suffix(name)
+    key = tmdb_search_cache_key(title, year)
+    entry = cache.get(key)
+    if entry:
+        if entry.get("id"):
+            return {"tmdb_id": entry["id"], "reason": None, "searched": False,
+                    "message": f"TMDB search cached match '{title}' ({year}) id={entry['id']}"}
+        if now - float(entry.get("checked", 0)) < TMDB_SEARCH_MISS_RETRY_SECONDS:
+            msg = tmdb_search_message(entry.get("outcome", ""), title, year,
+                                      count=entry.get("count", 0), ids=entry.get("ids"))
+            return {"tmdb_id": None, "reason": entry.get("outcome"), "searched": False,
+                    "message": f"{msg} (cached)"}
+    if search is None:
+        return {"tmdb_id": None, "reason": "missing_tmdb_id", "searched": False,
+                "message": f"skip: no TMDB ID for '{name}'"}
+    try:
+        results = search(title, year)
+    except TmdbSearchError as e:
+        return {"tmdb_id": None, "reason": "tmdb_search_error", "searched": True,
+                "message": tmdb_search_message("tmdb_search_error", title, year, error=str(e))}
+    m = match_tmdb_search_results(title, year, results)
+    msg = tmdb_search_message(m["outcome"], title, year, count=m["count"], ids=m["ids"])
+    if m["outcome"] == "matched":
+        cache[key] = {"id": m["ids"][0], "checked": now}
+        return {"tmdb_id": m["ids"][0], "reason": None, "searched": True, "message": msg}
+    cache[key] = {"id": None, "outcome": m["outcome"], "count": m["count"], "ids": m["ids"], "checked": now}
+    return {"tmdb_id": None, "reason": m["outcome"], "searched": True, "message": msg}
 
 
 class Plugin:
@@ -328,6 +466,28 @@ class Plugin:
         except Exception as e:
             logger.warning("TMDB movie lookup error for ID %s: %s", tmdb_id, e)
             return None
+
+    def _tmdb_search_movie(self, title: str, year: int, api_key: str) -> List[Dict[str, Any]]:
+        """Search TMDB by title and year. Raises TmdbSearchError without the URL (it holds the key)."""
+        elapsed = time.time() - self.last_tmdb_request
+        if elapsed < TMDB_RATE_LIMIT_DELAY:
+            time.sleep(TMDB_RATE_LIMIT_DELAY - elapsed)
+        try:
+            response = requests.get(
+                "https://api.themoviedb.org/3/search/movie",
+                params={"api_key": api_key, "query": title, "primary_release_year": year},
+                timeout=DEFAULT_TIMEOUT,
+            )
+        except Exception as e:
+            raise TmdbSearchError(type(e).__name__) from None
+        finally:
+            self.last_tmdb_request = time.time()
+        if response.status_code != 200:
+            raise TmdbSearchError(f"HTTP {response.status_code}")
+        try:
+            return list(response.json().get("results") or [])
+        except Exception as e:
+            raise TmdbSearchError(type(e).__name__) from None
 
     def _tmdb_lookup_series(self, tmdb_id: int, api_key: str, logger: Any) -> Optional[Dict[str, Any]]:
         """Lookup series details from TMDB."""
@@ -714,6 +874,11 @@ class Plugin:
         manifest = load_manifest(root)
         manifest_files = manifest.get("files", {})
         tmdb_cache = manifest.get("tmdb_cache", {})
+        search_cache = manifest.get("tmdb_search_cache", {})
+        tmdb_searches = 0
+        search = None
+        if tmdb_api_key and not dry_run:
+            search = lambda title, year: self._tmdb_search_movie(title, year, tmdb_api_key)
         live_paths = set()
         created = updated = skipped = errors = 0
         reasons: Dict[str, int] = {}
@@ -732,6 +897,20 @@ class Plugin:
                 continue
 
             tmdb_id = (movie.get("tmdb_id") or "").strip()
+            if not tmdb_id and tmdb_api_key:
+                found = resolve_movie_tmdb_id(movie.get("name") or "", movie.get("year"), search_cache, search, time.time())
+                if found["searched"]:
+                    tmdb_searches += 1
+                if found["tmdb_id"]:
+                    tmdb_id = str(found["tmdb_id"])
+                    movie = dict(movie, tmdb_id=tmdb_id)
+                    if verbose or found["searched"]:
+                        logger.info("[MOVIE %s] %s", movie_id, found["message"])
+                else:
+                    skipped += 1
+                    reasons[found["reason"]] = reasons.get(found["reason"], 0) + 1
+                    logger.info("[MOVIE %s] %s", movie_id, found["message"])
+                    continue
             if not tmdb_id:
                 skipped += 1
                 reasons["missing_tmdb_id"] = reasons.get("missing_tmdb_id", 0) + 1
@@ -785,9 +964,10 @@ class Plugin:
 
         manifest["files"] = manifest_files
         manifest["tmdb_cache"] = tmdb_cache
+        manifest["tmdb_search_cache"] = search_cache
         if not dry_run:
             save_manifest(root, manifest)
-        logger.info("Movie processing complete: created=%d, updated=%d, skipped=%d, errors=%d", created, updated, skipped, errors)
+        logger.info("Movie processing complete: created=%d, updated=%d, skipped=%d, errors=%d, tmdb_searches=%d", created, updated, skipped, errors, tmdb_searches)
 
         removed = 0
         if cleanup:

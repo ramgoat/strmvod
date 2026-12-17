@@ -15,7 +15,7 @@ Single file of interest: `plugin/plugin.py`.
 | Dispatcharr URL (external) | `http://localhost:9193` |
 | Dispatcharr URL (inside container) | `http://127.0.0.1:9191` |
 | API user | `strmvod` |
-| API password | `TESLA!bye0tenner` |
+| API password | not committed; export it as `DISPATCHARR_PASS` |
 | Container name | `dispatcharr` |
 | Compose file | `docker/docker-compose.local.yml` |
 | VOD output volume | `docker/.vod` → `/vod` inside container |
@@ -29,7 +29,7 @@ cd docker && docker compose -f docker-compose.local.yml up -d
 ```bash
 TOKEN=$(curl -s -X POST http://localhost:9193/api/accounts/token/ \
   -H "Content-Type: application/json" \
-  -d '{"username":"strmvod","password":"TESLA!bye0tenner"}' \
+  -d '{"username":"strmvod","password":"<DISPATCHARR_PASS>"}' \
   | python3 -c "import sys,json; print(json.load(sys.stdin)['access'])")
 ```
 
@@ -128,7 +128,7 @@ The original "all 532 skipped" result was most likely due to the test data havin
 ```bash
 TOKEN=$(curl -s -X POST http://localhost:9193/api/accounts/token/ \
   -H "Content-Type: application/json" \
-  -d '{"username":"strmvod","password":"TESLA!bye0tenner"}' \
+  -d '{"username":"strmvod","password":"<DISPATCHARR_PASS>"}' \
   | python3 -c "import sys,json; print(json.load(sys.stdin)['access'])")
 
 # Step 1 — save settings (mirrors what the UI does before running)
@@ -142,7 +142,7 @@ curl -s -X POST http://localhost:9193/api/plugins/plugins/strmvod/settings/ \
       "movies_root": "/vod/movies",
       "series_root": "/vod/series",
       "api_username": "strmvod",
-      "api_password": "TESLA!bye0tenner",
+      "api_password": "<DISPATCHARR_PASS>",
       "dispatcharr_host": "localhost:9193",
       "write_nfo_files": true,
       "cleanup_removed": false
@@ -163,7 +163,7 @@ Replace `"write_series"` with `"write_movies"` to run the movies action. The `pa
 # Confirm episodes are accessible for a known series
 TOKEN=$(curl -s -X POST http://localhost:9193/api/accounts/token/ \
   -H "Content-Type: application/json" \
-  -d '{"username":"strmvod","password":"TESLA!bye0tenner"}' \
+  -d '{"username":"strmvod","password":"<DISPATCHARR_PASS>"}' \
   | python3 -c "import sys,json; print(json.load(sys.stdin)['access'])")
 
 curl -s "http://localhost:9193/api/vod/series/158/episodes/" \

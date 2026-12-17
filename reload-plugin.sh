@@ -6,7 +6,7 @@ set -euo pipefail
 
 DISPATCHARR_URL="${DISPATCHARR_URL:-http://localhost:9193}"
 API_USER="${DISPATCHARR_USER:-strmvod}"
-API_PASS="${DISPATCHARR_PASS:-TESLA!bye0tenner}"
+API_PASS="${DISPATCHARR_PASS:?set DISPATCHARR_PASS to the API user password}"
 
 TOKEN=$(curl -sf -X POST "${DISPATCHARR_URL}/api/accounts/token/" \
   -H "Content-Type: application/json" \
